@@ -1,0 +1,231 @@
+#include <Adafruit_NeoPixel.h>
+#include <Servo.h>
+
+// =======================
+// NeoPixel config
+// =======================
+#define LED_PIN    PA0      // Data pin to your LED DIN
+#define NUM_LEDS   3
+Adafruit_NeoPixel strip(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+// =======================
+// HC-SR04 config
+// =======================
+#define TRIG_PIN   PA1
+#define ECHO_PIN   PA2
+
+// Distance thresholds
+const float NEAR_DIST_CM  = 10.0;   // distance to open
+const float FAR_DIST_CM   = 15.0;   // must be FAR to allow retrigger
+const float MIN_VALID_CM  = 2.0;    // ignore tiny bogus readings
+
+// =======================
+// SG90 Servo config
+// =======================
+#define SERVO_PIN        PA3
+const int SERVO_CLOSED  = 10;       // tune based on mechanism
+const int SERVO_OPEN    = 110;      // tune based on mechanism
+
+Servo gateServo;
+
+// =======================
+// Relay config (active LOW, NC wiring)
+// =======================
+#define RELAY_PIN PB3
+
+// coil ON (LOW) -> NC OPEN -> motor OFF
+// coil OFF (HIGH) -> NC CLOSED -> motor ON
+const bool RELAY_CUTPOWER   = LOW;
+const bool RELAY_ALLOWPOWER = HIGH;
+
+// =======================
+// Gate state machine
+// =======================
+enum GateState {
+  GATE_CLOSED,
+  GATE_OPENING,
+  GATE_OPEN,
+  GATE_CLOSING
+};
+
+GateState gateState = GATE_CLOSED;
+
+// Retrigger lockout:
+// Start FALSE so it won't auto-open on boot
+bool sensorClear = false;
+
+// Timers
+unsigned long gateOpenStartMs    = 0;
+unsigned long gateClosingStartMs = 0;
+
+const unsigned long GATE_OPEN_DURATION_MS = 5000;  // 5 seconds open
+const unsigned long GATE_CLOSING_TIME_MS  = 2000;  // 2 seconds closing
+
+// =======================
+// TEST CASE: stop system by time
+// =======================
+unsigned long systemStartTime = 0;
+const unsigned long TEST_STOP_TIME_MS = 20000;   // stop after 20 seconds
+
+// =======================
+// LED helper functions
+// =======================
+void setTrafficRed() {
+  strip.setPixelColor(0, strip.Color(255, 0, 0));   // Red
+  strip.setPixelColor(1, strip.Color(0, 0, 0));     // Off
+  strip.setPixelColor(2, strip.Color(0, 0, 0));     // Off
+  strip.show();
+}
+
+void setTrafficGreen() {
+  strip.setPixelColor(0, strip.Color(0, 0, 0));     // Off
+  strip.setPixelColor(1, strip.Color(0, 0, 0));     // Off
+  strip.setPixelColor(2, strip.Color(0, 255, 0));   // Green
+  strip.show();
+}
+
+void setTrafficYellow() {
+  strip.setPixelColor(0, strip.Color(0, 0, 0));     // Off
+  strip.setPixelColor(1, strip.Color(255, 255, 0)); // Yellow
+  strip.setPixelColor(2, strip.Color(0, 0, 0));     // Off
+  strip.show();
+}
+
+// =======================
+// HC-SR04 distance function
+// =======================
+float getDistanceCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+  if (duration == 0) return -1.0;
+
+  float d = duration / 58.0;
+  return d;
+}
+
+// =======================
+// Setup
+// =======================
+void setup() {
+  Serial.begin(115200);
+
+  // NeoPixels
+  strip.begin();
+  strip.show();
+
+  // HC-SR04 pins
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  // Servo
+  gateServo.attach(SERVO_PIN);
+  gateServo.write(SERVO_CLOSED);
+
+  // Relay
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, RELAY_CUTPOWER);   // motor OFF at startup
+
+  // Start LED state
+  setTrafficRed();
+
+  // Init test timer
+  systemStartTime = millis();
+}
+
+// =======================
+// Main Loop
+// =======================
+void loop() {
+  float distance = getDistanceCm();
+
+  // Debug output
+  Serial.print("Distance: ");
+  Serial.println(distance);
+
+  // =======================
+  // TEST STOP: stop entire system after X seconds
+  // =======================
+  if (millis() - systemStartTime >= TEST_STOP_TIME_MS) {
+    Serial.println("TEST STOP: Time limit reached! Stopping system.");
+
+    digitalWrite(RELAY_PIN, RELAY_CUTPOWER);  // stop motor power
+    gateServo.write(gateServo.read());        // freeze servo
+    setTrafficRed();                          // red LEDs
+    gateState = GATE_CLOSED;
+    sensorClear = false;
+    delay(100);
+    return;  // skip rest of loop
+  }
+
+  // =======================
+  // Sensor Clear Logic
+  // =======================
+  // Only treat as "far" if we either can't see anything, or it’s beyond FAR
+  if (distance < 0 || distance > FAR_DIST_CM) {
+    sensorClear = true;
+  }
+
+  unsigned long now = millis();
+
+  // =======================
+  // Gate State Machine
+  // =======================
+  switch (gateState) {
+
+    case GATE_CLOSED:
+      digitalWrite(RELAY_PIN, RELAY_CUTPOWER); // motor OFF
+      setTrafficRed();
+
+      // Only trigger when:
+      //  - sensorClear is true (we saw FAR at least once)
+      //  - distance is a valid close value
+      if (sensorClear &&
+          distance >= MIN_VALID_CM &&
+          distance > 0 &&
+          distance <= NEAR_DIST_CM) {
+
+        Serial.println("Trigger: NEAR object detected, opening gate.");
+        gateState = GATE_OPENING;
+        sensorClear = false;  // lockout until FAR again
+      }
+      break;
+
+    case GATE_OPENING:
+      Serial.println("Gate opening...");
+      digitalWrite(RELAY_PIN, RELAY_ALLOWPOWER);  // motor ON
+      gateServo.write(SERVO_OPEN);
+      setTrafficGreen();
+      gateOpenStartMs = now;
+      gateState = GATE_OPEN;
+      break;
+
+    case GATE_OPEN:
+      digitalWrite(RELAY_PIN, RELAY_ALLOWPOWER);  // motor still powered
+      if (now - gateOpenStartMs >= GATE_OPEN_DURATION_MS) {
+        Serial.println("Gate closing...");
+        setTrafficYellow();
+        gateServo.write(SERVO_CLOSED);
+        gateClosingStartMs = now;
+        gateState = GATE_CLOSING;
+      }
+      break;
+
+    case GATE_CLOSING:
+      digitalWrite(RELAY_PIN, RELAY_ALLOWPOWER);  // motor ON while moving
+      if (now - gateClosingStartMs >= GATE_CLOSING_TIME_MS) {
+        Serial.println("Gate closed.");
+        digitalWrite(RELAY_PIN, RELAY_CUTPOWER);  // cut motor power
+        setTrafficRed();
+        gateState = GATE_CLOSED;
+      }
+      break;
+  }
+
+  delay(100);
+}
